@@ -63,8 +63,10 @@ for (const scheme of ["light", "dark"]) {
     if (chrome === null) return t.skip("未找到 Chrome/Chromium，跳过真实 DOM 测试");
     const result = resultOf(scheme, "move").open;
     const conflict = result.rows.find((row) => row.id === "jxf/tokens-only");
+    const normal = result.rows.find((row) => row.id === "jxf/dsv4.1-flash");
     assert.match(conflict.text, /目标路由已存在同 id 的模型/);
-    assert.match(conflict.color, /rgb\(/, "行有颜色（标红由样式与原因文案共同表达）");
+    assert.match(conflict.color, /rgb\(/, "冲突行有实际计算颜色");
+    assert.notEqual(conflict.color, normal.color, "冲突行标红：与可搬行的文字颜色不同");
     assert.equal(result.confirmDisabled, true);
     assert.match(result.confirmLabel, /确认搬迁 3 个/);
     assert.deepEqual(result.footer, ["先解决 1 个冲突"]);
