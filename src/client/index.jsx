@@ -21,6 +21,7 @@ import {
   DESCRIBE_BATCH_SIZE,
   OVERVIEW_KEY_TEXT,
   buildRouteOverview,
+  compareRouteIds,
   credentialCellOf,
   describeBatches,
   describeOverviewSummary,
@@ -130,6 +131,12 @@ import {
   routeFieldLabels,
   routeFormFromProvider,
 } from "../core/route-edit.js";
+import {
+  MIGRATE_MODES,
+  classifyMigration,
+  describeMigrateModel,
+  planRouteModelMigrate,
+} from "../core/route-migrate.js";
 import {
   buildRouteCreatePlan,
   defaultProtocolChoice,
@@ -773,6 +780,20 @@ const s = {
     color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-primary, inherit))",
   },
   bulkError: { fontSize: FONT.hint, lineHeight: 1.5, color: "var(--dsw-alias-state-error-primary, #e05252)" },
+  // 跨路由搬模型的清单（工单 #44）：每行是「字形 + id + 摘要」三段，
+  // 冲突行整行标红，并直接把拒绝原因写在摘要位置。
+  migrateList: {
+    listStyle: "none", margin: 0, padding: 0,
+    display: "flex", flexDirection: "column", gap: GAP.xs,
+    maxHeight: 240, overflowY: "auto",
+  },
+  migrateRow: {
+    display: "flex", alignItems: "baseline", gap: GAP.sm,
+    fontSize: FONT.caption, lineHeight: 1.5, overflowWrap: "anywhere",
+  },
+  migrateRowBad: { color: "var(--dsw-alias-state-error-primary, #e05252)" },
+  migrateId: { fontWeight: 600, minWidth: 0 },
+  migrateMeta: { opacity: 0.8, minWidth: 0 },
   bulkFooter: {
     display: "flex", alignItems: "center", justifyContent: "space-between",
     gap: GAP.sm, flexWrap: "wrap",
@@ -808,6 +829,12 @@ const s = {
   overviewNote: {
     fontSize: FONT.hint, lineHeight: 1.5,
     color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-primary, inherit))",
+  },
+  // 协议快捷入口：长得像链接，实际是按钮（键盘可达），不改变表格行的点击行为。
+  overviewApiLink: {
+    appearance: "none", border: "none", background: "none", margin: 0, padding: 0,
+    font: "inherit", color: "inherit", cursor: "pointer",
+    textDecorationLine: "underline", textDecorationStyle: "dotted", textUnderlineOffset: 3,
   },
   overviewTable: { width: "100%", borderCollapse: "collapse", fontSize: FONT.caption },
   overviewTh: {
@@ -2629,6 +2656,136 @@ function BulkDeleteConfirmDialog({ routeId, count, ids, hiddenCount, busy, onCan
 }
 
 /**
+ * 跨路由搬模型的对话框（工单 #44）。
+ *
+ * 与删除确认不同，这里打开时不写盘：用户先选目标路由、看清每一行能不能搬，
+ * 确认才一次性提交两条 set。焦点 / Tab / Esc 由 Workbench 的 useDialogFocus
+ * 管（工单 #43 同一套）—— 打开时落在目标下拉上，关闭时还给打开它的批量按钮。
+ *
+ * 目标下拉排除源路由本身，并在每项后面标出协议：用户要看的正是「搬到哪种
+ * 协议下」。行摘要用 describeMigrateModel 的原始数字，方便对着核对参数。
+ */
+function MigrateModelsDialog({
+  mode,
+  sourceId,
+  targetRoutes,
+  targetId,
+  sourceModelCount,
+  selectedModels,
+  targetModels,
+  checked,
+  busy,
+  error,
+  dialogRef,
+  onTargetChange,
+  onToggleRow,
+  onKeyDown,
+  onCancel,
+  onConfirm,
+}) {
+  const copied = mode === MIGRATE_MODES.COPY;
+  const actionName = copied ? "复制" : "搬迁";
+  const rows = classifyMigration(selectedModels, targetModels);
+  const checkedRows = rows.map((row, index) => checked[index] === true);
+  const checkedCount = checkedRows.filter(Boolean).length;
+  // 只有被勾选的行才会进入写入计划，因此也只有它们的冲突会挡住确认。
+  const conflictCount = rows.filter((row, index) => checkedRows[index] && !row.ok).length;
+  const remaining = Math.max(sourceModelCount - checkedCount, 0);
+  const footerHint = conflictCount > 0
+    ? `先解决 ${conflictCount} 个冲突`
+    : copied
+      ? `复制后「${sourceId}」仍有 ${sourceModelCount} 个模型`
+      : `搬移后源路由还剩 ${remaining} 个模型`;
+  return (
+    <div
+      style={s.overlay}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onCancel();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        style={s.dialog}
+        role="dialog"
+        aria-modal="true"
+        aria-label="跨路由搬模型"
+        onKeyDown={onKeyDown}
+      >
+        <div style={s.pickerHeader}>
+          <span style={{ ...s.h, minWidth: 0, overflowWrap: "anywhere" }}>
+            {copied ? "复制模型到其他路由" : "把模型搬到其他路由"}
+          </span>
+          <span style={s.pickerHint}>跨路由</span>
+        </div>
+        <div style={s.row}>
+          <label style={{ ...s.field, flex: "0 1 420px" }}>
+            <span style={s.label}>目标路由</span>
+            <select
+              style={s.select}
+              value={targetId}
+              onChange={(event) => onTargetChange(event.target.value)}
+              aria-label="目标路由"
+            >
+              {targetRoutes.map((route) => (
+                <option key={route.id} value={route.id}>
+                  {`${route.id}（${route.api === "" ? "未指定协议" : route.api}）`}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <p style={s.sub}>将{actionName} {checkedCount} 个模型：</p>
+        <ul style={s.migrateList} aria-label="要搬迁的模型">
+          {rows.map((row, index) => (
+            <li
+              key={`${row.id}\u0000${index}`}
+              style={row.ok ? s.migrateRow : { ...s.migrateRow, ...s.migrateRowBad }}
+              data-migrate-row={row.id}
+            >
+              <input
+                type="checkbox"
+                checked={checkedRows[index]}
+                disabled={busy}
+                onChange={() => onToggleRow(index)}
+                aria-label={`勾选模型 ${row.id === "" ? `第 ${index + 1} 条` : row.id}`}
+              />
+              <span aria-hidden="true">{row.ok ? "✅" : "⛔"}</span>
+              <span style={s.migrateId}>{row.id === "" ? "（缺少 id）" : row.id}</span>
+              <span style={s.migrateMeta}>
+                {row.ok ? describeMigrateModel(selectedModels[index]) : row.reason}
+              </span>
+            </li>
+          ))}
+        </ul>
+        <p style={s.sub}>
+          提示：搬迁会从「{sourceId}」移除这 {checkedCount} 个模型；复制则两边都保留。
+        </p>
+        {error !== "" ? (
+          <div style={s.bulkError} role="alert" aria-label="搬模型失败原因">{error}</div>
+        ) : null}
+        <div style={s.pickerFooter}>
+          <span style={s.pickerHint}>{footerHint}</span>
+          <span style={{ display: "flex", gap: GAP.sm }}>
+            <button type="button" style={s.btn} onClick={onCancel} aria-label="取消搬模型">取消</button>
+            <button
+              type="button"
+              style={busy || conflictCount > 0 || checkedCount === 0
+                ? { ...s.btnPrimary, ...s.btnDisabled }
+                : s.btnPrimary}
+              disabled={busy || conflictCount > 0 || checkedCount === 0}
+              onClick={onConfirm}
+              aria-label={copied ? "确认复制" : "确认搬迁"}
+            >
+              {busy ? `${actionName}中…` : `确认${actionName} ${checkedCount} 个`}
+            </button>
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
  * 删除整条路由的二次确认：写明模型条数与不可撤销，并按密钥的真实状态
  * 说明会不会一并删除密钥（工单 #26）。
  *
@@ -2636,8 +2793,16 @@ function BulkDeleteConfirmDialog({ routeId, count, ids, hiddenCount, busy, onCan
  * 共用、只读、读不到时说法不同，按钮文字直接写清后果。密钥状态还在读取
  * 时确认按钮禁用 —— 绝不在「要不要删密钥」还没确定时就把配置删掉。
  */
-function DeleteRouteDialog({ routeId, modelCount, keyRef, keyState, sharedBy, error, busy, onCancel, onConfirm }) {
-  const copy = describeRouteDeleteDialog({ routeId, modelCount, ref: keyRef, keyState, sharedBy, error });
+function DeleteRouteDialog({ routeId, modelCount, routeCount, keyRef, keyState, sharedBy, error, busy, onCancel, onConfirm }) {
+  const copy = describeRouteDeleteDialog({
+    routeId,
+    modelCount,
+    routeCount,
+    ref: keyRef,
+    keyState,
+    sharedBy,
+    error,
+  });
   return (
     <ConfirmDialog
       ariaLabel="删除路由确认"
@@ -2732,6 +2897,7 @@ function RouteOverviewCard({
   onToggle,
   onHover,
   onSwitch,
+  onFocusApi,
   onRetry,
 }) {
   const status = overview?.status ?? "idle";
@@ -2841,7 +3007,22 @@ function RouteOverviewCard({
                           )}
                         </span>
                       </td>
-                      <td style={s.overviewTd}>{row.api === "" ? "未指定" : row.api}</td>
+                      {/* 工单 #44：协议名本身就是「换协议」的快捷入口 —— 点它切到这条
+                          路由、展开路由设置，并把焦点放到协议下拉，省一次找。 */}
+                      <td style={s.overviewTd}>
+                        <button
+                          type="button"
+                          style={s.overviewApiLink}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onFocusApi(row.id);
+                          }}
+                          aria-label={`改协议 ${row.id}`}
+                          title="换协议不需要重建路由：改完协议，下面 models 全部保留"
+                        >
+                          {row.api === "" ? "未指定" : row.api}
+                        </button>
+                      </td>
                       <td style={{ ...s.overviewTd, ...s.overviewActionCell }}>
                         <button
                           type="button"
@@ -3040,7 +3221,7 @@ function RouteSettingsCard({
         <div style={s.row}>
           <Field
             label="协议 (api)"
-            hint="选项随应用版本自动更新"
+            hint={"选项随应用版本自动更新。\n换协议不需要重建路由：改完这里，下面 models 全部保留。"}
           >
             <select
               style={s.select}
@@ -3321,6 +3502,7 @@ function RouteSettingsCard({
         <DeleteRouteDialog
           routeId={routeId}
           modelCount={deletePlan.modelCount}
+          routeCount={deletePlan.routeCount}
           keyRef={deletePlan.ref}
           keyState={deletePlan.keyState}
           sharedBy={deletePlan.sharedBy}
@@ -3517,11 +3699,25 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
   const [bulkError, setBulkError] = React.useState("");
   // 批量删除的二次确认；打开后不写盘，确认才走一次 mutate。
   const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
+  // 工单 #44：跨路由搬 / 复制模型的对话框；null = 关闭。targetId 是用户在下拉里
+  // 选的目标路由（打开时默认第一条其它路由），源路由永远是当前路由。
+  const [migrate, setMigrate] = React.useState(null);
+  const [migrateError, setMigrateError] = React.useState("");
+  const migrateDialogRef = React.useRef(null);
+  // 聚焦目标下拉、Tab 圈定、关闭后把焦点还给批量栏上打开它的那个按钮。
+  const migrateTriggerRef = React.useRef(null);
+  const trapMigrateTab = useDialogFocus(migrate !== null, migrateDialogRef, migrateTriggerRef);
 
   // 路由设置卡片的状态放在 Workbench：卡片组件保持无 hook，测试用的轻量
   // 渲染器（按组件树展开函数调用而不隔离 hook 槽）才能安全地展开它。
   const [routeFormState, setRouteFormState] = React.useState(null);
+  // 表单属于哪条路由：切路由时表单要晚一帧才预填完，其余逻辑（例如总览里
+  // 点协议要聚焦下拉）必须知道「这份表单已经是对面那条路由的了」。
+  const [routeFormOwner, setRouteFormOwner] = React.useState("");
   const [routeCardOpen, setRouteCardOpen] = React.useState(false);
+  // 总览点协议：等卡片展开 + 表单预填完成后聚焦协议下拉（工单 #44）。
+  const pendingRouteApiFocus = React.useRef("");
+  const routeApiFocusScheduled = React.useRef(false);
   const [routeConfirmOpen, setRouteConfirmOpen] = React.useState(false);
   // 改密钥引用名的二次确认（工单 #37）：只有「旧密钥已配置、可写、且没有别的
   // 路由共用」才打开。value 里带着待保存的表单与新旧引用名；确认后按
@@ -3639,14 +3835,39 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
 
   // 切换路由时收起卡片并重新预填十个字段；不把上一条路由的表单带过来。
   React.useEffect(() => {
-    setRouteCardOpen(false);
+    // 从总览「协议」列切过来时保持展开：用户点的就是「改协议」。
+    setRouteCardOpen(pendingRouteApiFocus.current === routeId);
     setRouteConfirmOpen(false);
     setRenameConfirm(null);
     setRouteDefaultUsageOpen({ contextWindow: false, maxTokens: false, input: false });
     setRouteFormState(routeFormFromProvider(route));
+    setRouteFormOwner(routeId);
     connectionTestGeneration.current += 1;
     setConnectionTest({ status: "idle", tone: "", text: "" });
   }, [routeId]);
+
+  // 协议快捷入口的焦点交接：卡片已展开、表单已经是这条路由的那一份，才把
+  // 焦点交给协议下拉。展开卡片会顺带触发密钥 describe 等异步重渲染，所以放到
+  // 下一个任务里再聚焦 —— 那时 DOM 已经是最终那份，焦点不会被后续渲染带走。
+  React.useEffect(() => {
+    const target = pendingRouteApiFocus.current;
+    if (target === "" || target !== routeId) return undefined;
+    if (!routeCardOpen || routeFormOwner !== routeId || routeFormState === null) return undefined;
+    if (routeApiFocusScheduled.current) return undefined;
+    if (typeof window === "undefined" || typeof window.setTimeout !== "function") return undefined;
+    routeApiFocusScheduled.current = true;
+    const timer = window.setTimeout(() => {
+      routeApiFocusScheduled.current = false;
+      if (pendingRouteApiFocus.current !== target || routeId !== target) return;
+      pendingRouteApiFocus.current = "";
+      const select = document.querySelector('[aria-label="路由协议"]');
+      focusElement(select);
+    }, 0);
+    return () => {
+      routeApiFocusScheduled.current = false;
+      window.clearTimeout(timer);
+    };
+  });
 
   // 新建路由成功后，路由卡片自动展开并预填新路由的字段。等 providers 快照
   // 里真的出现这条路由再展开：快照更新可能比 mutate 的 resolve 晚一帧。
@@ -3654,6 +3875,7 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
     if (revealCreatedRoute === null || revealCreatedRoute !== routeId || route === undefined) return;
     setRevealCreatedRoute(null);
     setRouteFormState(routeFormFromProvider(route));
+    setRouteFormOwner(routeId);
     setRouteCardOpen(true);
   }, [revealCreatedRoute, route, routeId]);
 
@@ -3851,6 +4073,7 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
   });
   const deletePlan = {
     modelCount: deleteRouteTarget.modelCount,
+    routeCount: deleteRouteTarget.routeCount,
     ref: deleteRouteTarget.ref,
     sharedBy: deleteRouteTarget.sharedBy,
     keyState: deleteKeyState,
@@ -4088,6 +4311,35 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
     !busy &&
     modelSelected.size > 0 &&
     bulkLivePlan?.status === "ok";
+  // 工单 #44：搬模型的目标候选 = 除源路由外的全部路由，按 id 字母序，每项带
+  // 协议名 —— 用户要看的正是「搬到哪种协议下」。
+  const migrateTargetRoutes = React.useMemo(
+    () => routes
+      .filter((id) => id !== routeId)
+      .sort(compareRouteIds)
+      .map((id) => ({ id, api: typeof providers[id]?.api === "string" ? providers[id].api : "" })),
+    [routes, providers, routeId],
+  );
+  // 勾选集合是绝对下标；对话框按源数组顺序列出，摘要才对得上用户看到的行。
+  const migrateSelectedModels = React.useMemo(
+    () => [...modelSelected]
+      .sort((left, right) => left - right)
+      .map((index) => routeModels[index])
+      .filter((model) => model !== null && typeof model === "object" && !Array.isArray(model)),
+    [modelSelected, routeModels],
+  );
+  // 目标路由可能被别处删掉：还在候选里就用它，否则回落到第一条。写盘前计划层
+  // 还会按最新快照复核一次，这里只是让下拉与摘要仍能渲染。
+  const migrateTargetId = migrate === null
+    ? ""
+    : migrateTargetRoutes.some((route) => route.id === migrate.targetId)
+      ? migrate.targetId
+      : migrateTargetRoutes[0]?.id ?? "";
+  const migrateTargetModels = migrateTargetId === "" ? [] : providers[migrateTargetId]?.models;
+  // 对话框里每行可再取消；checked 与 migrateSelectedModels 同序（打开时全选）。
+  const migrateCheckedModels = migrate === null
+    ? []
+    : migrateSelectedModels.filter((_, index) => migrate.checked[index] === true);
 
   // 切换路由后清掉上一条路由的候选、选择器与批量预览；未完成的请求由 generation 作废。
   React.useEffect(() => {
@@ -4114,6 +4366,8 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
     setBulkForm(null);
     setBulkError("");
     setBulkDeleteOpen(false);
+    setMigrate(null);
+    setMigrateError("");
   }, [routeId]);
 
   // 模型增删改（含别处改配置）后下标全变：清空选择与批量表单，避免继续
@@ -4133,11 +4387,15 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
     }
   }, [modelSelected, bulkForm]);
 
-  // 选择被清空（取消选择 / 列表变化 / 写盘成功）时关闭批量删除确认，
-  // 避免弹窗还写着已经不存在的目标。
+  // 选择被清空（取消选择 / 列表变化 / 写盘成功）时关闭批量删除确认与搬模型
+  // 对话框，避免弹窗还写着已经不存在的目标。
   React.useEffect(() => {
     if (bulkDeleteOpen && modelSelected.size === 0) setBulkDeleteOpen(false);
-  }, [bulkDeleteOpen, modelSelected]);
+    if (migrate !== null && modelSelected.size === 0) {
+      setMigrate(null);
+      setMigrateError("");
+    }
+  }, [bulkDeleteOpen, migrate, modelSelected]);
 
   // 键盘移动后行的 key 会变，手柄被重建、焦点丢失；写盘成功后把焦点还给
   // 新位置的手柄，保证可以连续按方向键。
@@ -5110,6 +5368,122 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
     }
   }
 
+  // ── 跨路由搬 / 复制模型（工单 #44）──────────────────────────────────────
+
+  /**
+   * 打开搬模型对话框：不写盘，只记模式、默认目标与触发按钮（关闭后还焦点）。
+   * 只有一条路由时没有目标可选，批量按钮在界面上已经是禁用态，这里再守一道。
+   */
+  function openMigrate(mode) {
+    if (busy || !writable || modelSelected.size === 0 || migrateTargetRoutes.length === 0) return;
+    migrateTriggerRef.current = {
+      containerLabel: "模型批量操作",
+      buttonLabel: mode === MIGRATE_MODES.COPY ? "复制到其他路由" : "搬到其他路由",
+    };
+    setMigrateError("");
+    setMigrate({
+      mode,
+      targetId: migrateTargetRoutes[0].id,
+      checked: migrateSelectedModels.map(() => true),
+    });
+  }
+
+  function closeMigrate() {
+    if (busy) return;
+    setMigrate(null);
+    setMigrateError("");
+  }
+
+  function changeMigrateTarget(targetId) {
+    setMigrateError("");
+    setMigrate((current) => (current === null ? current : { ...current, targetId }));
+  }
+
+  /** 对话框里再取消 / 勾回某一条；只改本地勾选，不写盘。 */
+  function toggleMigrateRow(index) {
+    if (busy) return;
+    setMigrateError("");
+    setMigrate((current) => {
+      if (current === null) return current;
+      const checked = current.checked.slice();
+      checked[index] = checked[index] !== true;
+      return { ...current, checked };
+    });
+  }
+
+  /** Esc 关闭；Tab 圈在对话框内（与工单 #43 的 useDialogFocus 同一套）。 */
+  function handleMigrateKeyDown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeMigrate();
+      return;
+    }
+    trapMigrateTab(event);
+  }
+
+  /**
+   * 确认搬 / 复制：按最新快照重算一次计划，再只调用一次 mutate。
+   *
+   * 计划层的 staleSource / staleTarget / idConflict 都在写盘之前拒绝，且一条
+   * op 都不产出；被 mutate 拒绝时同样不改本地状态（选择与对话框都留着），
+   * 只提示重新读取 —— 绝不先乐观地清空选择。
+   */
+  async function confirmMigrate() {
+    if (migrate === null || busy || !writable || migrateTargetId === "") return;
+    const latestProviders = providersOf(scope.getSnapshot());
+    // 路由还在但没写过 models 是合法的（宿主按空数组处理）；只有整条路由不见了
+    // 才算 stale —— 传 undefined 让计划层报「已变化，请重新读取」。
+    const modelsOf = (id) => {
+      const route = latestProviders[id];
+      if (route === undefined) return undefined;
+      return Array.isArray(route.models) ? route.models : [];
+    };
+    const plan = planRouteModelMigrate({
+      mode: migrate.mode,
+      sourceId: routeId,
+      targetId: migrateTargetId,
+      sourceModels: modelsOf(routeId),
+      targetModels: modelsOf(migrateTargetId),
+      selectedModels: migrateCheckedModels,
+    });
+    if (plan.status !== "ok") {
+      setMigrateError(plan.message);
+      return;
+    }
+    const copied = plan.mode === MIGRATE_MODES.COPY;
+    const actionName = copied ? "复制" : "搬迁";
+    setMigrateError("");
+    setBusy(true);
+    setToast(null);
+    try {
+      const ok = await scope.mutate(plan.ops);
+      if (ok) {
+        setMigrate(null);
+        clearModelSelection();
+        closeEditor();
+        setDeleteTarget(null);
+        const count = plan.movedIds.length;
+        // 源路由搬空了：直接把下一步（删掉这条空路由）说出来。
+        const emptySource = !copied && plan.sourceAfter !== null && plan.sourceAfter.length === 0;
+        setToast({
+          tone: "good",
+          text: copied
+            ? `已复制 ${count} 个模型到「${migrateTargetId}」`
+            : `已把 ${count} 个模型从「${routeId}」搬到「${migrateTargetId}」${emptySource ? `；「${routeId}」已没有模型，可以删掉它了` : ""}`,
+        });
+      } else {
+        setToast({
+          tone: "bad",
+          text: `${actionName}被系统拒绝（配置已变化或校验失败），未写入任何配置；已重新读取当前配置，请核对后重试`,
+        });
+      }
+    } catch (error) {
+      setToast({ tone: "bad", text: `${actionName}异常：${error?.message ?? error}；未写入任何配置` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function updateEditForm(patch) {
     setEditForm((current) => (current === null ? current : { ...current, ...patch }));
   }
@@ -5559,6 +5933,26 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
     }
   }
 
+  /**
+   * 总览「协议」列的快捷入口（工单 #44）：切到那条路由、展开路由设置卡片，
+   * 并把焦点交给协议下拉 —— 用户找的正是「换协议」这件事，别让他再翻一遍。
+   */
+  function focusRouteApi(targetId) {
+    if (targetId === "" || busy) return;
+    pendingRouteApiFocus.current = targetId;
+    if (targetId !== routeId) {
+      selectRoute(targetId);
+      return;
+    }
+    if (!routeCardOpen) {
+      setRouteCardOpen(true);
+      return;
+    }
+    // 卡片已经展开、表单已经是当前路由的那一份：不需要再渲染，直接交焦点。
+    const select = typeof document === "undefined" ? null : document.querySelector('[aria-label="路由协议"]');
+    if (focusElement(select)) pendingRouteApiFocus.current = "";
+  }
+
   function toggleRouteCard() {
     // 收起卡片时确认弹窗一并消失：不能留一个看不见却仍挂着的待确认状态。
     if (routeCardOpen) setRenameConfirm(null);
@@ -5736,6 +6130,7 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
       }
       const nextForm = routeFormFromProvider(providersOf(scope.getSnapshot())[routeId]);
       setRouteFormState(nextForm);
+      setRouteFormOwner(routeId);
       setToast({ tone: "good", text: `已保存路由设置 ${routeId}（${plan.ops.length} 条 op）${renameToastSuffix()}` });
       return { ok: true, form: nextForm };
     } catch (error) {
@@ -6067,6 +6462,7 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
         onToggle={toggleOverview}
         onHover={setOverviewHover}
         onSwitch={selectRoute}
+        onFocusApi={focusRouteApi}
         onRetry={retryOverview}
       />
 
@@ -6313,6 +6709,38 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
                 title={bulkDeleteBlocked ? "不能删除全部模型；至少保留一条模型" : "删除选中的模型"}
               >
                 批量删除
+              </button>
+              <button
+                type="button"
+                style={busy || !writable || modelSelected.size === 0 || migrateTargetRoutes.length === 0
+                  ? { ...s.btnSmall, ...s.btnDisabled }
+                  : s.btnSmall}
+                disabled={busy || !writable || modelSelected.size === 0 || migrateTargetRoutes.length === 0}
+                onClick={() => openMigrate(MIGRATE_MODES.MOVE)}
+                aria-label="搬到其他路由"
+                title={modelSelected.size === 0
+                  ? "请先勾选要搬的模型"
+                  : migrateTargetRoutes.length === 0
+                    ? "只有一条路由，没有可搬到的目标"
+                    : "把选中的模型搬到另一条路由（源路由不再保留）"}
+              >
+                搬到其他路由…
+              </button>
+              <button
+                type="button"
+                style={busy || !writable || modelSelected.size === 0 || migrateTargetRoutes.length === 0
+                  ? { ...s.btnSmall, ...s.btnDisabled }
+                  : s.btnSmall}
+                disabled={busy || !writable || modelSelected.size === 0 || migrateTargetRoutes.length === 0}
+                onClick={() => openMigrate(MIGRATE_MODES.COPY)}
+                aria-label="复制到其他路由"
+                title={modelSelected.size === 0
+                  ? "请先勾选要复制的模型"
+                  : migrateTargetRoutes.length === 0
+                    ? "只有一条路由，没有可复制到的目标"
+                    : "把选中的模型复制到另一条路由（两边都保留）"}
+              >
+                复制到其他路由…
               </button>
               <button
                 type="button"
@@ -6941,6 +7369,27 @@ function Workbench({ configForms, discoverModels, credentialOps, listConfigurabl
           busy={busy}
           onCancel={() => setBulkDeleteOpen(false)}
           onConfirm={confirmBulkDelete}
+        />
+      ) : null}
+
+      {migrate !== null ? (
+        <MigrateModelsDialog
+          mode={migrate.mode}
+          sourceId={routeId}
+          targetRoutes={migrateTargetRoutes}
+          targetId={migrateTargetId}
+          sourceModelCount={routeModels.length}
+          selectedModels={migrateSelectedModels}
+          targetModels={Array.isArray(migrateTargetModels) ? migrateTargetModels : []}
+          checked={migrate.checked}
+          busy={busy}
+          error={migrateError}
+          dialogRef={migrateDialogRef}
+          onTargetChange={changeMigrateTarget}
+          onToggleRow={toggleMigrateRow}
+          onKeyDown={handleMigrateKeyDown}
+          onCancel={closeMigrate}
+          onConfirm={confirmMigrate}
         />
       ) : null}
     </div>

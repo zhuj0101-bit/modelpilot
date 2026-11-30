@@ -84,8 +84,14 @@ test("三个区块使用 settings-card 卡片语言与统一圆角", () => {
   assert.match(source, /const CARD = Object\.freeze\(\{[\s\S]*?settings-card-fill/);
 });
 
-test("四个原生 select 统一 s.select（appearance:none + 自绘箭头）", () => {
-  assert.equal((source.match(/style=\{s\.select\}/g) ?? []).length, 4, "四个 select 都引用同一个 s.select");
+test("五个原生 select 统一 s.select（appearance:none + 自绘箭头）", () => {
+  // 工单 #44：跨路由搬模型的「目标路由」下拉是第 5 个原生 select，与其余四个
+  // 共用同一份 s.select 外观（不另起一套样式）。
+  assert.equal(
+    (source.match(/style=\{s\.select\}/g) ?? []).length,
+    5,
+    "五个 select 都引用同一个 s.select",
+  );
   assert.doesNotMatch(source, /<select[^>]*style=\{s\.input\}/, "select 不再复用 input 样式");
   assert.ok(source.includes('appearance: "none"'), "appearance:none");
   assert.match(source, /const SELECT = Object\.freeze\(\{[\s\S]*?linear-gradient/, "自绘箭头");
