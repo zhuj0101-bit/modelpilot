@@ -346,7 +346,9 @@ ${HELPERS}
     saveDisabled: byAria("保存路由设置").disabled,
     deleteDisabled: byAria("删除路由").disabled,
     apiOptions: [...byAria("路由协议").options].map((option) => option.value),
-    schemaHint: document.querySelectorAll('[title="选项随应用版本自动更新"]').length > 0,
+    // 工单 #44 起提示多了「换协议不需要重建路由」一句：这里按前缀找同一个字段提示。
+    schemaHint: document.querySelectorAll('[title^="选项随应用版本自动更新"]').length > 0,
+    apiHintTitle: byAria("路由协议")?.closest("label")?.querySelector("[title]")?.title ?? "",
     fallbackNotice: document.body.innerText.includes("协议清单读取失败，使用内置列表"),
     defaultsHint: [...document.querySelectorAll("[title]")].some((element) => element.title.includes("回落顺序：模型自己 → 内置目录 → 路由默认值")),
     cacheOptions: [...byAria("路由缓存").options].map((option) => option.value),
@@ -475,6 +477,42 @@ ${HELPERS}
     routeStillMissing: providers["backup-route"] === undefined,
   };
   providers["backup-route"] = removedRoute;
+
+  // ── 7. 工单 #44：换协议不重建路由 —— 先切到 anthropic-messages 存一次，再从
+  //      anthropic-messages 切回 openai-completions：两次都只写一条 api 叶子路径，
+  //      该路由的 models 一条不少（协议是路由级的，模型对象里没有协议字段）。
+  // 第 5 步已经删掉 preview-chat，这里用仍在的 backup-route（1 条模型）。
+  setSelect(routeSelect(), "backup-route");
+  await sleep(20);
+  if (routeSummary()?.getAttribute("aria-expanded") !== "true") {
+    routeSummary().click();
+    await sleep(20);
+  }
+  const modelsBeforeProtocol = providers["backup-route"].models.length;
+  setSelect(byAria("路由协议"), "anthropic-messages");
+  result.protocolTo = { ops: opsOf(), saveDisabled: byAria("保存路由设置").disabled };
+  byAria("保存路由设置").click();
+  await sleep(30);
+  const afterFirstProtocolSave = {
+    ops: mutations[mutations.length - 1],
+    api: providers["backup-route"].api,
+    models: providers["backup-route"].models.length,
+  };
+  // 现在这条路由的 api 就是 anthropic-messages：把它改回 openai-completions。
+  setSelect(byAria("路由协议"), "openai-completions");
+  result.protocolBack = {
+    ops: opsOf(),
+    hint: byAria("路由协议")?.closest("label")?.querySelector("[title]")?.title ?? "",
+  };
+  byAria("保存路由设置").click();
+  await sleep(30);
+  result.protocol = {
+    first: afterFirstProtocolSave,
+    secondOps: mutations[mutations.length - 1],
+    api: providers["backup-route"].api,
+    models: providers["backup-route"].models.length,
+    modelsBefore: modelsBeforeProtocol,
+  };
 
   document.getElementById("result").textContent = JSON.stringify(result);
   } catch (error) {

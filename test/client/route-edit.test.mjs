@@ -399,4 +399,36 @@ for (const scheme of ["light", "dark"]) {
     assert.equal(result.prefill.saveDisabled, true);
     assert.equal(result.prefill.mutations, 0);
   });
+
+  // ── 工单 #44：让「同一条路由换协议」被看见 ────────────────────────────
+  test(`${scheme} 主题：协议字段的提示写明「换协议不需要重建路由」`, async (t) => {
+    if (chrome === null) return t.skip("未找到 Chrome/Chromium，跳过真实 DOM 测试");
+    const result = await probe(scheme);
+    assert.match(result.expanded.apiHintTitle, /选项随应用版本自动更新/);
+    assert.match(result.expanded.apiHintTitle, /换协议不需要重建路由/);
+    assert.match(result.expanded.apiHintTitle, /models 全部保留/);
+  });
+
+  test(`${scheme} 主题：anthropic-messages 路由改回 openai-completions → 只写一条 api 叶子，模型数不变`, async (t) => {
+    if (chrome === null) return t.skip("未找到 Chrome/Chromium，跳过真实 DOM 测试");
+    const result = await probe(scheme);
+    // 先确认前置：第一次切换把这条路由的 api 写成 anthropic-messages。
+    assert.deepEqual(result.protocolTo.ops, [
+      { op: "set", path: ["providers", "backup-route", "api"], value: "anthropic-messages" },
+    ]);
+    assert.equal(result.protocolTo.saveDisabled, false);
+    assert.deepEqual(result.protocol.first.ops, result.protocolTo.ops);
+    assert.equal(result.protocol.first.api, "anthropic-messages");
+    assert.equal(result.protocol.first.models, 1, "改协议不动 models");
+
+    // 现在这条路由的 api 就是 anthropic-messages：改回 openai-completions。
+    assert.deepEqual(result.protocolBack.ops, [
+      { op: "set", path: ["providers", "backup-route", "api"], value: "openai-completions" },
+    ]);
+    assert.match(result.protocolBack.hint, /换协议不需要重建路由/);
+    assert.deepEqual(result.protocol.secondOps, result.protocolBack.ops);
+    assert.equal(result.protocol.api, "openai-completions");
+    assert.equal(result.protocol.models, 1, "改协议前后 models 条数相同");
+    assert.equal(result.protocol.models, result.protocol.modelsBefore);
+  });
 }

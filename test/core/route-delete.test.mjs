@@ -264,3 +264,75 @@ test("文案容错：缺 routeId / modelCount / keyState 时仍给出可读文�
   assert.equal(copy.body, "这会移除该路由的全部配置（0 个模型）。它没有存储的密钥。");
   assert.equal(copy.confirmLabel, "删除路由");
 });
+
+// ── 指路文案（工单 #44）─────────────────────────────────────────────────
+
+test("指路：modelCount > 0 且路由数 > 1 → 正文补「换协议」与「搬到其他路由」两句", () => {
+  const copy = describeRouteDeleteDialog({
+    routeId: "my-relay-msg",
+    modelCount: 3,
+    routeCount: 2,
+    ref: "MY_RELAY_MSG_API_KEY",
+    keyState: ROUTE_DELETE_KEY_STATE.absent,
+  });
+  assert.match(copy.body, /这会移除该路由的全部配置（3 个模型）/);
+  assert.match(copy.body, /如果只是想换协议，可以直接改「协议」字段，模型会保留。/);
+  assert.match(copy.body, /如果想把模型留给另一条路由，先选「搬到其他路由」。/);
+  assert.match(copy.body, /^这会移除.*它没有存储的密钥。如果只是想换协议/);
+});
+
+test("指路：每个密钥状态都带上这两句（正文收尾，不冲淡后果）", () => {
+  for (const keyState of Object.values(ROUTE_DELETE_KEY_STATE)) {
+    const copy = describeRouteDeleteDialog({
+      routeId: "relay",
+      modelCount: 2,
+      routeCount: 3,
+      ref: "RELAY_API_KEY",
+      keyState,
+    });
+    assert.match(copy.body, /如果只是想换协议/, keyState);
+    assert.match(copy.body, /先选「搬到其他路由」/, keyState);
+    assert.ok(copy.body.indexOf("如果只是想换协议") > 0, `${keyState}：指路两句在正文末尾`);
+  }
+});
+
+test("指路：modelCount 为 0 → 不出现这两句", () => {
+  const copy = describeRouteDeleteDialog({
+    routeId: "my-relay-msg",
+    modelCount: 0,
+    routeCount: 2,
+    ref: "MY_RELAY_MSG_API_KEY",
+    keyState: ROUTE_DELETE_KEY_STATE.absent,
+  });
+  assert.doesNotMatch(copy.body, /如果只是想换协议/);
+  assert.doesNotMatch(copy.body, /搬到其他路由/);
+});
+
+test("指路：只有一条路由 → 不出现这两句（没有可搬的目标）", () => {
+  const copy = describeRouteDeleteDialog({
+    routeId: "my-relay-msg",
+    modelCount: 3,
+    routeCount: 1,
+    ref: "MY_RELAY_MSG_API_KEY",
+    keyState: ROUTE_DELETE_KEY_STATE.absent,
+  });
+  assert.doesNotMatch(copy.body, /如果只是想换协议/);
+  assert.doesNotMatch(copy.body, /搬到其他路由/);
+});
+
+test("指路：routeCount 缺省按 1 条处理，既有文案逐字不变", () => {
+  const copy = describeRouteDeleteDialog({
+    routeId: "test-relay",
+    modelCount: 3,
+    ref: "TEST_RELAY_API_KEY",
+    keyState: ROUTE_DELETE_KEY_STATE.absent,
+  });
+  assert.equal(copy.body, "这会移除该路由的全部配置（3 个模型）。它没有存储的密钥。");
+});
+
+test("删除目标带上路由总数：buildRouteDeleteTarget 从最新快照数", () => {
+  const providers = { "preview-chat": route(), "beta-relay": route() };
+  assert.equal(buildRouteDeleteTarget("preview-chat", providers).routeCount, 2);
+  assert.equal(buildRouteDeleteTarget("gone", providers).routeCount, 2);
+  assert.equal(buildRouteDeleteTarget("", undefined).routeCount, 0);
+});

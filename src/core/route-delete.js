@@ -55,9 +55,12 @@ export function routesSharingKeyRef(routeId, providers, ref) {
  * 删除确认需要的全部事实，一律从**最新快照**重算（弹窗打开与点确认是两个
  * 时刻，路由可能已被别处删除、apiKeyEnv 可能已被改过）。
  *
+ * routeCount 指向导里多余的指路文案：只有「还有别的路由」时，「先搬到其他
+ * 路由」才是一条真正走得通的路。
+ *
  * @param {string} routeId 要删除的路由 id
  * @param {object} providers 最新的 providers 映射
- * @returns {{routeId: string, modelCount: number, ref: string, sharedBy: string[]}}
+ * @returns {{routeId: string, modelCount: number, routeCount: number, ref: string, sharedBy: string[]}}
  */
 export function buildRouteDeleteTarget(routeId, providers) {
   const map = isPlainObject(providers) ? providers : {};
@@ -66,6 +69,7 @@ export function buildRouteDeleteTarget(routeId, providers) {
   return {
     routeId: typeof routeId === "string" ? routeId : "",
     modelCount: Array.isArray(provider?.models) ? provider.models.length : 0,
+    routeCount: Object.keys(map).length,
     ref,
     sharedBy: routesSharingKeyRef(routeId, map, ref),
   };
@@ -112,8 +116,12 @@ export function routeDeleteRemovesKey(keyState) {
  *
  * 正文里的引用名只是引用名，永远不是密钥内容。
  *
- * @param {{routeId?: string, modelCount?: number, ref?: string, keyState?: string, sharedBy?: string[],
- *   error?: string}} facts
+ * 工单 #44：`modelCount > 0` 且 `routeCount > 1` 时，正文末尾补两句指路 ——
+ * 直接改「协议」就能换协议（模型不丢），或者先把模型搬到另一条路由。两句
+ * 只在真的还有别的路由时才出现。
+ *
+ * @param {{routeId?: string, modelCount?: number, routeCount?: number, ref?: string,
+ *   keyState?: string, sharedBy?: string[], error?: string}} facts
  * @returns {{title: string, body: string, hint: string, confirmLabel: string, confirmDisabled: boolean}}
  */
 export function describeRouteDeleteDialog(facts) {
@@ -124,15 +132,23 @@ export function describeRouteDeleteDialog(facts) {
     ? facts.sharedBy.filter((id) => typeof id === "string" && id !== "")
     : [];
   const state = typeof facts?.keyState === "string" ? facts.keyState : ROUTE_DELETE_KEY_STATE.absent;
+  // 只有「还有别的路由」时下面两句才成立：独占一条路由的人没有可搬的目标，
+  // 说了也只是空头许诺。缺省按 1 条处理，保持既有文案逐字不变。
+  const routeCount = Number.isInteger(facts?.routeCount) && facts.routeCount > 0 ? facts.routeCount : 1;
+  const nextSteps = modelCount > 0 && routeCount > 1
+    ? "如果只是想换协议，可以直接改「协议」字段，模型会保留。如果想把模型留给另一条路由，先选「搬到其他路由」。"
+    : "";
   const title = `删除路由「${routeId}」？`;
   const base = `这会移除该路由的全部配置（${modelCount} 个模型）`;
   // 不可撤销这件事留在页脚提示里：正文按工单规定的句子写，不额外堆句子。
   const keepHint = "这一步不能撤销；删除后不会影响其它路由。";
+  /** 正文统一的收尾：既有的状态说明在前，指路两句在后，避免冲淡后果。 */
+  const body = (text) => `${text}${nextSteps}`;
 
   if (state === ROUTE_DELETE_KEY_STATE.checking) {
     return {
       title,
-      body: `${base}，正在检查是否存在存储的密钥…`,
+      body: body(`${base}，正在检查是否存在存储的密钥…`),
       hint: "检查完成前无法确认是否会一并删除密钥，因此还不能确认删除。",
       confirmLabel: "删除路由",
       confirmDisabled: true,
@@ -144,7 +160,7 @@ export function describeRouteDeleteDialog(facts) {
     const reason = typeof facts?.error === "string" && facts.error !== "" ? `（${facts.error}）` : "";
     return {
       title,
-      body: `${base}。无法确认是否存在存储的密钥，因此只会删除配置。`,
+      body: body(`${base}。无法确认是否存在存储的密钥，因此只会删除配置。`),
       hint: `${ref === "" ? "密钥" : `密钥 ${ref}`} 可能仍保留在凭据存储中${reason}。这一步不能撤销。`,
       confirmLabel: "删除路由",
       confirmDisabled: false,
@@ -153,7 +169,7 @@ export function describeRouteDeleteDialog(facts) {
   if (state === ROUTE_DELETE_KEY_STATE.configured) {
     return {
       title,
-      body: `${base}，并一并删除存储的密钥 ${ref}。密钥删除后无法恢复。`,
+      body: body(`${base}，并一并删除存储的密钥 ${ref}。密钥删除后无法恢复。`),
       hint: keepHint,
       confirmLabel: "删除路由和密钥",
       confirmDisabled: false,
@@ -163,7 +179,7 @@ export function describeRouteDeleteDialog(facts) {
     const users = sharedBy.length > 0 ? `（${sharedBy.join("、")}）` : "";
     return {
       title,
-      body: `${base}。密钥 ${ref} 仍被其他路由使用${users}，将保留。`,
+      body: body(`${base}。密钥 ${ref} 仍被其他路由使用${users}，将保留。`),
       hint: keepHint,
       confirmLabel: "删除路由",
       confirmDisabled: false,
@@ -172,7 +188,7 @@ export function describeRouteDeleteDialog(facts) {
   if (state === ROUTE_DELETE_KEY_STATE.readonly) {
     return {
       title,
-      body: `${base}。密钥 ${ref} 由环境变量提供，不可从此处删除，将保留。`,
+      body: body(`${base}。密钥 ${ref} 由环境变量提供，不可从此处删除，将保留。`),
       hint: keepHint,
       confirmLabel: "删除路由",
       confirmDisabled: false,
@@ -180,7 +196,7 @@ export function describeRouteDeleteDialog(facts) {
   }
   return {
     title,
-    body: `${base}。它没有存储的密钥。`,
+    body: body(`${base}。它没有存储的密钥。`),
     hint: keepHint,
     confirmLabel: "删除路由",
     confirmDisabled: false,
